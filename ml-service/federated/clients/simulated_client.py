@@ -47,6 +47,7 @@ class SimulatedClient:
         base_parameters: list[list[float]] | None = None,
         preprocessor: Pipeline | None = None,
         round_index: int = 0,
+        use_preprocessing: bool = True,
     ) -> dict:
         """Train a local model starting from base_parameters and return its update."""
         y_arr = np.asarray(y, dtype=object)
@@ -61,8 +62,10 @@ class SimulatedClient:
 
         if preprocessor is not None:
             X_scaled = preprocessor.transform(X)
-        else:
+        elif use_preprocessing:
             X_scaled = build_preprocessor().fit_transform(X)
+        else:
+            X_scaled = np.asarray(X, dtype=float)
 
         n_features = int(X_scaled.shape[1])
         classifier = build_federated_classifier(

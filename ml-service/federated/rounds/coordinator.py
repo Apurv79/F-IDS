@@ -6,7 +6,6 @@ from typing import Literal
 from uuid import uuid4
 
 import pandas as pd
-from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 
 from federated.aggregation.fedavg import aggregate_parameters
@@ -26,8 +25,13 @@ from federated.rounds.partitioning import (
     create_iid_partitions,
     create_non_iid_partitions,
 )
+from ml.dataset.deduplication import deduplicate_exact_rows
 from ml.evaluation.metrics import evaluate_classifier
 from ml.features.extractor import FEATURE_COLUMNS, extract_frame
+from ml.features.preextracted import PreextractedFeatureSelector
+from ml.training.splits import split_dataframe
+
+InputMode = Literal["http_raw", "preextracted"]
 
 
 @dataclass
@@ -48,12 +52,26 @@ class FederatedCoordinator:
         self,
         initial_model_version: str = "v1",
         classes: Sequence[str] = CANONICAL_CLASS_ORDER,
+        input_mode: InputMode = "http_raw",
     ):
         self.current_model_version = initial_model_version
         self.current_round: FederatedRound | None = None
         self.global_parameters: list[list[float]] | None = None
         self.global_preprocessor: Pipeline | None = None
         self.classes: tuple[str, ...] = tuple(classes)
+        self.input_mode: InputMode = input_mode
+        self.feature_selector: PreextractedFeatureSelector | None = None
+        self.selected_feature_columns: tuple[str, ...] | None = None
+
+    def _extract_features(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Select pre-extracted features or run HTTP extraction depending on input_mode."""
+        if self.input_mode == "preextracted":
+            if self.feature_selector is None:
+                raise RuntimeError(
+                    "PreextractedFeatureSelector must be fitted on training data before feature extraction"
+                )
+            return self.feature_selector.transform(frame)
+        return extract_frame(frame)
 
     def start_round(self) -> FederatedRound:
         """Start a round pinned to the current global model version."""
@@ -149,14 +167,15 @@ class FederatedCoordinator:
     def fit_global_preprocessor(self, client_datasets: list[pd.DataFrame]) -> Pipeline:
         """Build a federated preprocessor from aggregated client feature statistics."""
         local_stats = [
-            compute_local_scaler_stats(extract_frame(client_df))
+            compute_local_scaler_stats(self._extract_features(client_df))
             for client_df in client_datasets
             if not client_df.empty
         ]
         global_stats = aggregate_scaler_stats(local_stats)
+        feature_names = self.selected_feature_columns or tuple(FEATURE_COLUMNS)
         self.global_preprocessor = build_federated_preprocessor(
             global_stats,
-            feature_names=FEATURE_COLUMNS,
+            feature_names=feature_names,
         )
         return self.global_preprocessor
 
@@ -165,16 +184,13 @@ class FederatedCoordinator:
         test_data: pd.DataFrame,
         label_column: str = "label",
         preprocessor: Pipeline | None = None,
+        use_preprocessing: bool = True,
     ) -> dict:
         """Evaluate current global parameters on held-out test data using federated scaling."""
         if self.global_parameters is None:
             raise RuntimeError("No global parameters available to evaluate")
 
-        active_preprocessor = preprocessor or self.global_preprocessor
-        if active_preprocessor is None:
-            raise RuntimeError("No federated preprocessor available for evaluation")
-
-        X_test = extract_frame(test_data)
+        X_test = self._extract_features(test_data)
         y_test = test_data[label_column]
 
         classifier = build_federated_classifier()
@@ -184,6 +200,14 @@ class FederatedCoordinator:
             classes=self.classes,
             n_features=int(X_test.shape[1]),
         )
+
+        if not use_preprocessing:
+            return evaluate_classifier(classifier, X_test.to_numpy(dtype=float), y_test)
+
+        active_preprocessor = preprocessor or self.global_preprocessor
+        if active_preprocessor is None:
+            raise RuntimeError("No federated preprocessor available for evaluation")
+
         eval_pipeline = Pipeline([
             ("preprocessor", active_preprocessor),
             ("classifier", classifier),
@@ -198,9 +222,10 @@ class FederatedCoordinator:
         random_seed: int = 42,
         local_epochs: int = 5,
         round_index: int = 0,
+        use_preprocessing: bool = True,
     ) -> dict:
         """Execute a single federated round over pre-partitioned client datasets."""
-        if self.global_preprocessor is None:
+        if use_preprocessing and self.global_preprocessor is None:
             self.fit_global_preprocessor(client_datasets)
 
         round_info = self.start_round()
@@ -219,15 +244,16 @@ class FederatedCoordinator:
                 classes=self.classes,
             )
 
-            X_client = extract_frame(client_df)
+            X_client = self._extract_features(client_df)
             y_client = client_df[label_column]
 
             update = client.fit(
                 X_client,
                 y_client,
                 base_parameters=self.global_parameters,
-                preprocessor=self.global_preprocessor,
+                preprocessor=self.global_preprocessor if use_preprocessing else None,
                 round_index=round_index,
+                use_preprocessing=use_preprocessing,
             )
 
             self.submit_update(
@@ -242,7 +268,8 @@ class FederatedCoordinator:
         eval_metrics = self.evaluate_global_model(
             test_data,
             label_column=label_column,
-            preprocessor=self.global_preprocessor,
+            preprocessor=self.global_preprocessor if use_preprocessing else None,
+            use_preprocessing=use_preprocessing,
         )
 
         return {
@@ -265,25 +292,49 @@ class FederatedCoordinator:
         random_seed: int = 42,
         num_rounds: int = 1,
         local_epochs: int = 5,
+        input_mode: InputMode | None = None,
+        feature_columns: Sequence[str] | None = None,
+        use_preprocessing: bool = True,
+        deduplicate: bool = False,
+        group_column: str | None = None,
     ) -> dict:
         """Run an end-to-end multi-round simulation with fixed train/test split and partitions."""
         if num_rounds < 1:
             raise ValueError("num_rounds must be at least 1")
 
+        active_mode = input_mode or self.input_mode
+        self.input_mode = active_mode
+
+        working_df = dataset
+        duplicates_removed = 0
+        if deduplicate:
+            working_df, duplicates_removed = deduplicate_exact_rows(working_df)
+
+        groups = working_df[group_column] if group_column is not None else None
+
         # 1. Split global evaluation set vs training set once for the simulation
-        stratify = (
-            dataset[label_column]
-            if dataset[label_column].value_counts().min() >= 2
-            else None
-        )
-        train_data, test_data = train_test_split(
-            dataset,
+        train_data, test_data = split_dataframe(
+            working_df,
+            label_column=label_column,
             test_size=0.2,
-            random_state=random_seed,
-            stratify=stratify,
+            random_seed=random_seed,
+            stratify=True,
+            groups=groups,
         )
 
-        # 2. Partition training data across edge clients once so partitions stay fixed across rounds
+        # 2. Decide feature columns using training data ONLY
+        if active_mode == "preextracted":
+            exclude_cols = (group_column,) if group_column is not None else ()
+            self.feature_selector = PreextractedFeatureSelector(
+                feature_columns=feature_columns,
+                exclude_columns=exclude_cols,
+            ).fit(train_data, label_column=label_column)
+            self.selected_feature_columns = self.feature_selector.selected_columns_
+        else:
+            self.feature_selector = None
+            self.selected_feature_columns = tuple(FEATURE_COLUMNS)
+
+        # 3. Partition training data across edge clients once so partitions stay fixed across rounds
         if partition_strategy == "iid":
             client_datasets = create_iid_partitions(
                 train_data, num_clients=num_clients, seed=random_seed
@@ -296,10 +347,13 @@ class FederatedCoordinator:
                 seed=random_seed,
             )
 
-        # 3. Fit federated preprocessing statistics once without pooling raw data
-        self.fit_global_preprocessor(client_datasets)
+        # 4. Fit federated preprocessing statistics once on training partitions only
+        if use_preprocessing:
+            self.fit_global_preprocessor(client_datasets)
+        else:
+            self.global_preprocessor = None
 
-        # 4. Run sequential federated rounds on fixed partitions and frozen test set
+        # 5. Run sequential federated rounds on fixed partitions and frozen test set
         round_history = [
             self.run_round(
                 client_datasets=client_datasets,
@@ -308,6 +362,7 @@ class FederatedCoordinator:
                 random_seed=random_seed,
                 local_epochs=local_epochs,
                 round_index=round_idx,
+                use_preprocessing=use_preprocessing,
             )
             for round_idx in range(num_rounds)
         ]
@@ -316,8 +371,11 @@ class FederatedCoordinator:
         return {
             "round_id": final_round["round_id"],
             "strategy": partition_strategy,
+            "input_mode": active_mode,
             "num_clients": num_clients,
             "num_rounds": num_rounds,
+            "duplicates_removed": duplicates_removed,
+            "selected_feature_columns": list(self.selected_feature_columns or ()),
             "previous_model_version": final_round["previous_model_version"],
             "new_model_version": final_round["new_model_version"],
             "test_accuracy": final_round["test_accuracy"],

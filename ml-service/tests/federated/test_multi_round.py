@@ -100,7 +100,7 @@ def test_multi_round_simulation_splits_once_and_uses_federated_scaler(monkeypatc
     split_calls = 0
     partition_calls = 0
 
-    orig_split = coordinator_module.train_test_split
+    orig_split = coordinator_module.split_dataframe
     orig_non_iid = coordinator_module.create_non_iid_partitions
 
     def counted_split(*args, **kwargs):
@@ -113,7 +113,7 @@ def test_multi_round_simulation_splits_once_and_uses_federated_scaler(monkeypatc
         partition_calls += 1
         return orig_non_iid(*args, **kwargs)
 
-    monkeypatch.setattr(coordinator_module, "train_test_split", counted_split)
+    monkeypatch.setattr(coordinator_module, "split_dataframe", counted_split)
     monkeypatch.setattr(coordinator_module, "create_non_iid_partitions", counted_non_iid)
 
     coordinator = FederatedCoordinator(initial_model_version="v1.0.0")
@@ -134,9 +134,10 @@ def test_multi_round_simulation_splits_once_and_uses_federated_scaler(monkeypatc
     # Verify global preprocessor statistics match pooled training statistics
     train_df, _ = orig_split(
         dataset,
+        label_column="label",
         test_size=0.2,
-        random_state=42,
-        stratify=dataset["label"],
+        random_seed=42,
+        stratify=True,
     )
     X_train_pooled = extract_frame(train_df).to_numpy(dtype=float)
     scaler = coordinator.global_preprocessor.named_steps["scaler"]
