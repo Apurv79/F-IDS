@@ -109,3 +109,4 @@ class PreextractedFeatureSelector:
     ) -> pd.DataFrame:
         """Fit on train_frame and return transformed training features."""
         return self.fit(train_frame, label_column=label_column).transform(train_frame)
+

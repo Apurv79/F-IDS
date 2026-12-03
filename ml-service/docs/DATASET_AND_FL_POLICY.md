@@ -87,3 +87,4 @@ All datasets map into the five canonical `CANONICAL_LABELS` (`ml/dataset/labels.
 | `Anomalous` / `1` | `Other/Anomaly` |
 
 *(CSIC2010 natively provides binary `Normal` vs `Anomalous` labels, so only those two canonical classes are populated unless a curated subset supplies finer labels.)*
+
